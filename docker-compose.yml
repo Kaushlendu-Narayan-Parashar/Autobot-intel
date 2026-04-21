@@ -1,0 +1,42 @@
+version: "3.9"
+
+services:
+  ai-web-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ai-web-agent
+    ports:
+      - "${API_PORT:-8000}:8000"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o}
+      - BROWSER_HEADLESS=true
+      - BROWSER_TIMEOUT=${BROWSER_TIMEOUT:-30000}
+      - MAX_STEPS=${MAX_STEPS:-20}
+      - STEP_DELAY_MIN=${STEP_DELAY_MIN:-0.5}
+      - STEP_DELAY_MAX=${STEP_DELAY_MAX:-2.0}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - CORS_ORIGINS=${CORS_ORIGINS:-["http://localhost:3000","http://localhost:8000"]}
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+    networks:
+      - agent-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+        reservations:
+          memory: 512M
+
+networks:
+  agent-network:
+    driver: bridge
