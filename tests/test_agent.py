@@ -65,13 +65,13 @@ class TestConfiguration:
         assert isinstance(settings.has_api_key, bool)
 
     def test_api_key_hint_masks_key(self):
-        """api_key_hint masks the API key safely."""
+        """api_key_hint reports configured providers safely."""
         from config import settings
         hint = settings.api_key_hint
-        # Should not contain a full key
         assert hint is not None
-        if settings.has_api_key:
-            assert "..." in hint or "***" in hint
+        assert isinstance(hint, str)
+        # Should either show 'Configured: ...' or 'No API keys configured'
+        assert "Configured" in hint or "No API" in hint
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -549,12 +549,12 @@ class TestAIAgent:
         assert "maximum steps" in result["reason"].lower() or "exceeded" in result["reason"].lower()
 
     def test_agent_fails_without_api_key(self):
-        """Agent returns helpful fail action when no API key."""
+        """Agent returns helpful fail action when no providers configured."""
         from agent.agent_core import AIAgent
         agent = AIAgent(api_key="")
         result = agent.decide_action("test", {"url": "http://test.com", "elements": []})
         assert result["action"] == "fail"
-        assert "api key" in result["reason"].lower() or "API" in result["reason"]
+        assert "provider" in result["reason"].lower() or "api" in result["reason"].lower()
 
     def test_agent_fails_on_empty_task(self):
         """Agent returns fail for empty task description."""

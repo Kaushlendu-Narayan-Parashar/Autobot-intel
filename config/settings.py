@@ -55,14 +55,54 @@ class Settings(BaseModel):
     The `settings` singleton at module level is the only instance needed.
     """
 
-    # --- OpenAI ---
+    # --- LLM Providers ---
     openai_api_key: Optional[str] = Field(
         default=None,
-        description="OpenAI API key for LLM-powered agent decisions",
+        description="OpenAI API key (GPT-4o, GPT-3.5)",
     )
     openai_model: str = Field(
         default="gpt-4o",
         description="OpenAI model identifier",
+    )
+    gemini_api_key: Optional[str] = Field(
+        default=None,
+        description="Google Gemini API key (free tier available)",
+    )
+    gemini_model: str = Field(
+        default="gemini-2.0-flash",
+        description="Gemini model identifier",
+    )
+    anthropic_api_key: Optional[str] = Field(
+        default=None,
+        description="Anthropic Claude API key",
+    )
+    anthropic_model: str = Field(
+        default="claude-3-5-sonnet-20241022",
+        description="Claude model identifier",
+    )
+    groq_api_key: Optional[str] = Field(
+        default=None,
+        description="Groq API key (ultra-fast, free tier)",
+    )
+    groq_model: str = Field(
+        default="llama-3.3-70b-versatile",
+        description="Groq model identifier",
+    )
+    ollama_base_url: str = Field(
+        default="http://localhost:11434",
+        description="Ollama local server URL",
+    )
+    ollama_model: str = Field(
+        default="llama3.2",
+        description="Ollama model name",
+    )
+    llm_fallback_chain: str = Field(
+        default="openai,gemini,groq,ollama",
+        description="Comma-separated provider fallback order",
+    )
+    primary_provider: str = Field(
+        default="openai",
+        description="Primary LLM provider name",
     )
 
     # --- Browser ---
@@ -150,18 +190,37 @@ class Settings(BaseModel):
 
     @property
     def has_api_key(self) -> bool:
-        """Check if a valid-looking API key is configured."""
-        return bool(self.openai_api_key and self.openai_api_key.strip())
+        """Check if ANY LLM provider has a valid API key or Ollama is available."""
+        return bool(
+            (self.openai_api_key and self.openai_api_key.strip())
+            or (self.gemini_api_key and self.gemini_api_key.strip())
+            or (self.anthropic_api_key and self.anthropic_api_key.strip())
+            or (self.groq_api_key and self.groq_api_key.strip())
+        )
+
+    @property
+    def configured_providers(self) -> List[str]:
+        """List of provider names that have API keys configured."""
+        providers = []
+        if self.openai_api_key and self.openai_api_key.strip():
+            providers.append("openai")
+        if self.gemini_api_key and self.gemini_api_key.strip():
+            providers.append("gemini")
+        if self.anthropic_api_key and self.anthropic_api_key.strip():
+            providers.append("anthropic")
+        if self.groq_api_key and self.groq_api_key.strip():
+            providers.append("groq")
+        providers.append("ollama")  # Always available if server running
+        return providers
 
     @property
     def api_key_hint(self) -> str:
-        """Return a safe, masked hint about the configured API key."""
-        if not self.has_api_key:
-            return "Not configured"
-        key = self.openai_api_key or ""
-        if len(key) > 12:
-            return f"{key[:8]}...{key[-4:]}"
-        return "***"
+        """Return a safe summary of configured providers."""
+        configured = self.configured_providers
+        if len(configured) <= 1:  # only ollama
+            return "No API keys configured"
+        names = [n for n in configured if n != "ollama"]
+        return f"Configured: {', '.join(names)}"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -184,19 +243,35 @@ class Settings(BaseModel):
                 return default
 
         return cls(
+            # LLM Providers
             openai_api_key=os.getenv("OPENAI_API_KEY") or None,
             openai_model=os.getenv("OPENAI_MODEL", "gpt-4o"),
+            gemini_api_key=os.getenv("GEMINI_API_KEY") or None,
+            gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.0-flash"),
+            anthropic_api_key=os.getenv("ANTHROPIC_API_KEY") or None,
+            anthropic_model=os.getenv("ANTHROPIC_MODEL", "claude-3-5-sonnet-20241022"),
+            groq_api_key=os.getenv("GROQ_API_KEY") or None,
+            groq_model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+            ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
+            ollama_model=os.getenv("OLLAMA_MODEL", "llama3.2"),
+            llm_fallback_chain=os.getenv("LLM_FALLBACK_CHAIN", "openai,gemini,groq,ollama"),
+            primary_provider=os.getenv("PRIMARY_PROVIDER", "openai"),
+            # Browser
             browser_headless=os.getenv("BROWSER_HEADLESS", "true").lower() == "true",
             browser_timeout_ms=_int("BROWSER_TIMEOUT", 30000),
             screenshot_dir=os.getenv("SCREENSHOT_DIR", "data/screenshots"),
+            # Agent
             max_steps=_int("MAX_STEPS", 20),
             step_delay_min=_float("STEP_DELAY_MIN", 0.5),
             step_delay_max=_float("STEP_DELAY_MAX", 2.0),
             max_conversation_history=_int("MAX_CONVERSATION_HISTORY", 20),
+            # Storage
             data_output_dir=os.getenv("DATA_OUTPUT_DIR", "data/outputs"),
+            # API
             api_host=os.getenv("API_HOST", "0.0.0.0"),
             api_port=_int("API_PORT", 8000),
             cors_origins=_parse_cors_origins(),
+            # Logging
             log_level=os.getenv("LOG_LEVEL", "INFO"),
             log_dir=os.getenv("LOG_DIR", "logs"),
         )

@@ -1,15 +1,9 @@
 """
 AI Agent Core — The decision-making engine of the system.
 
-Runs the observe → reason → act loop using an LLM (OpenAI GPT).
+Runs the observe → reason → act loop using any LLM provider via the
+FallbackProvider (OpenAI, Gemini, Claude, Groq, Ollama with cascading failover).
 Each step: receive page state → ask LLM for action → return typed action.
-
-KEY FIXES from original:
-- Replaced blocking time.sleep() with async asyncio.sleep() [M1]
-- Added conversation history trimming to prevent token overflow [M10]
-- Uses config.settings instead of scattered os.getenv() calls [M12/M13]
-- Uses typed models instead of raw dicts
-- Validates API key at construction with helpful error message [C5]
 """
 
 from __future__ import annotations
@@ -19,8 +13,6 @@ import json
 import logging
 import random
 from typing import Any, Optional
-
-from openai import OpenAI
 
 from config import settings
 from models.actions import AgentAction, parse_action
@@ -87,40 +79,52 @@ class AIAgent:
         self,
         api_key: Optional[str] = None,
         model: Optional[str] = None,
+        provider_name: Optional[str] = None,
     ) -> None:
         """
-        Initialize the AI Agent.
+        Initialize the AI Agent with multi-LLM fallback.
 
         Args:
-            api_key: OpenAI API key (falls back to settings.openai_api_key)
-            model: Model identifier (falls back to settings.openai_model)
-
-        Raises:
-            No exception — if API key is missing, decide_action() will return
-            a helpful FailAction instead of crashing.
+            api_key: Override API key for primary provider
+            model: Override model identifier
+            provider_name: Force a specific provider (skips fallback)
         """
-        resolved_key = api_key or settings.openai_api_key
-        self._has_valid_key = bool(resolved_key and resolved_key.strip())
+        from llm import create_provider, create_fallback_chain
 
-        # Initialize OpenAI client even without a key — it won't crash
-        # until an actual API call is made. We handle that in decide_action().
-        self._client: Optional[OpenAI] = None
-        if self._has_valid_key:
-            self._client = OpenAI(api_key=resolved_key)
+        # Build the LLM provider
+        if provider_name:
+            # Single provider mode
+            kwargs = {}
+            if api_key:
+                kwargs["api_key"] = api_key
+            if model:
+                kwargs["model"] = model
+            self._llm = create_provider(provider_name, **kwargs)
+        else:
+            # Fallback chain mode
+            self._llm = create_fallback_chain()
 
-        self._model = model or settings.openai_model
+        # If api_key provided, also try creating an OpenAI provider as override
+        if api_key and not provider_name:
+            override = create_provider("openai", api_key=api_key, model=model or settings.openai_model)
+            if override and override.is_available():
+                # Prepend to fallback chain
+                if hasattr(self._llm, '_providers'):
+                    self._llm._providers.insert(0, override)
+
+        self._has_valid_provider = self._llm is not None and self._llm.is_available()
         self._conversation_history: list[dict[str, str]] = []
         self._step_count: int = 0
         self._max_steps: int = settings.max_steps
         self._max_history: int = settings.max_conversation_history
         self._delay_min: float = settings.step_delay_min
         self._delay_max: float = settings.step_delay_max
+        self._last_provider: Optional[str] = None
 
         logger.info(
-            "AIAgent initialized (model=%s, max_steps=%d, api_key=%s)",
-            self._model,
+            "AIAgent initialized (providers=%s, max_steps=%d)",
+            self._llm.display_name if self._llm else "none",
             self._max_steps,
-            "configured" if self._has_valid_key else "MISSING",
         )
 
     @property
@@ -147,6 +151,16 @@ class AIAgent:
     def conversation_history(self, value: list[dict[str, str]]) -> None:
         """Allow setting history for testing."""
         self._conversation_history = value
+
+    @property
+    def last_provider(self) -> Optional[str]:
+        """Name of the last LLM provider that responded."""
+        return self._last_provider
+
+    @property
+    def llm(self):
+        """The underlying LLM provider."""
+        return self._llm
 
     def reset(self) -> None:
         """Reset the agent state between tasks."""
@@ -205,15 +219,15 @@ class AIAgent:
             logger.error("decide_action called with empty/invalid task")
             return {"action": "fail", "reason": "No task description provided"}
 
-        # Check API key
-        if not self._has_valid_key or self._client is None:
-            logger.error("No OpenAI API key configured")
+        # Check LLM availability
+        if not self._llm or not self._llm.is_available():
+            logger.error("No LLM provider available")
             return {
                 "action": "fail",
                 "reason": (
-                    "OpenAI API key not configured. "
-                    "Set OPENAI_API_KEY in your .env file. "
-                    "Get a key at https://platform.openai.com/api-keys"
+                    "No LLM provider configured. Set at least one API key in .env: "
+                    "OPENAI_API_KEY, GEMINI_API_KEY, GROQ_API_KEY, or ANTHROPIC_API_KEY. "
+                    "Or run Ollama locally (https://ollama.ai)."
                 ),
             }
 
@@ -235,18 +249,39 @@ class AIAgent:
         self._trim_history()
 
         try:
-            response = self._client.chat.completions.create(
-                model=self._model,
-                messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    *self._conversation_history,
-                ],
-                temperature=_LLM_TEMPERATURE,
-                max_tokens=_LLM_MAX_TOKENS,
-                timeout=_LLM_TIMEOUT_SECONDS,
-            )
+            import asyncio
+            loop = None
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                pass
 
-            response_text = response.choices[0].message.content or ""
+            messages = [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                *self._conversation_history,
+            ]
+
+            # Use the FallbackProvider (handles retries across providers)
+            if loop and loop.is_running():
+                # We're in an async context — run synchronously in thread
+                import concurrent.futures
+                with concurrent.futures.ThreadPoolExecutor() as pool:
+                    llm_response = pool.submit(
+                        lambda: asyncio.run(self._llm.chat(
+                            messages=messages,
+                            temperature=_LLM_TEMPERATURE,
+                            max_tokens=_LLM_MAX_TOKENS,
+                        ))
+                    ).result(timeout=60)
+            else:
+                llm_response = asyncio.run(self._llm.chat(
+                    messages=messages,
+                    temperature=_LLM_TEMPERATURE,
+                    max_tokens=_LLM_MAX_TOKENS,
+                ))
+
+            response_text = llm_response.content
+            self._last_provider = llm_response.provider
             self._conversation_history.append(
                 {"role": "assistant", "content": response_text}
             )
@@ -260,14 +295,14 @@ class AIAgent:
                 )
                 return {"action": "fail", "reason": "Could not parse LLM response as JSON"}
 
-            # Validate action has required field
             if "action" not in action_data:
                 logger.warning("LLM returned JSON without 'action' key: %s", action_data)
                 return {"action": "fail", "reason": "LLM response missing 'action' field"}
 
             logger.info(
-                "Step %d: LLM decided '%s' — %s",
+                "Step %d: [%s] decided '%s' — %s",
                 self._step_count,
+                llm_response.provider,
                 action_data.get("action"),
                 action_data.get("reason", "")[:100],
             )

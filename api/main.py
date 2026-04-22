@@ -143,6 +143,19 @@ async def health_check() -> HealthResponse:
     )
 
 
+
+@app.get("/api/providers")
+async def get_providers() -> dict:
+    """Get status of all LLM providers in the fallback chain."""
+    from llm import create_fallback_chain
+    chain = create_fallback_chain()
+    return {
+        "providers": chain.get_provider_status(),
+        "fallback_chain": settings.llm_fallback_chain,
+        "configured": settings.configured_providers,
+    }
+
+
 @app.post("/api/tasks", response_model=TaskSubmitResponse)
 async def submit_task(
     request: TaskSubmitRequest,
